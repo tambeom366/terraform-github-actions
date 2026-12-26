@@ -1,14 +1,7 @@
+
 name: Deploy Application to EC2
 
 on:
-  workflow_run:
-    workflows:
-      - Terraform AWS Infrastructure and Application
-    types:
-      - completed
-    branches:
-      - main
-
   workflow_dispatch:
 
 permissions:
@@ -16,7 +9,6 @@ permissions:
 
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
 
     env:
@@ -25,8 +17,6 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -43,17 +33,21 @@ jobs:
       - name: Get Existing EC2 Details
         run: |
           terraform init -input=false
+          terraform output -json public_ips > ips.json
+          terraform output -raw security_group_id > sg.txt
 
-          echo "PUBLIC_IPS=$(terraform output -json public_ips | jq -r 'join(" ")')" >> "$GITHUB_ENV"
-          echo "SG_ID=$(terraform output -raw security_group_id)" >> "$GITHUB_ENV"
+          echo "PUBLIC_IPS=$(jq -r 'join(" ")' ips.json)" >> "$GITHUB_ENV"
+          echo "SG_ID=$(cat sg.txt)" >> "$GITHUB_ENV"
 
-      - name: Configure SSH
+      - name: Configure SSH Key
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
         run: |
           mkdir -p ~/.ssh
-          printf '%s\n' '${{ secrets.EC2_SSH_PRIVATE_KEY }}' > ~/.ssh/om.pem
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/om.pem
           chmod 600 ~/.ssh/om.pem
 
-      - name: Temporarily Allow GitHub Runner SSH
+      - name: Allow Temporary SSH Access
         run: |
           RUNNER_IP=$(curl -fsS https://checkip.amazonaws.com | tr -d '\n')
           echo "RUNNER_IP=$RUNNER_IP" >> "$GITHUB_ENV"
@@ -64,15 +58,10 @@ jobs:
             --port 22 \
             --cidr "$RUNNER_IP/32"
 
-          echo "SSH_RULE_ADDED=true" >> "$GITHUB_ENV"
-
-      - name: Deploy Application
+      - name: Install Nginx and Deploy Application
         run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-
           for IP in $PUBLIC_IPS; do
-            echo "Deploying application to $IP"
+            echo "Deploying to $IP"
 
             for attempt in {1..20}; do
               if ssh -i ~/.ssh/om.pem \
@@ -81,8 +70,19 @@ jobs:
                 ec2-user@"$IP" "echo connected"; then
                 break
               fi
+
+              if [ "$attempt" -eq 20 ]; then
+                echo "SSH connection failed for $IP"
+                exit 1
+              fi
+
               sleep 15
             done
+
+            ssh -i ~/.ssh/om.pem \
+              -o StrictHostKeyChecking=no \
+              ec2-user@"$IP" \
+              "sudo dnf install -y nginx && sudo systemctl enable --now nginx"
 
             scp -i ~/.ssh/om.pem \
               -o StrictHostKeyChecking=no \
@@ -91,16 +91,18 @@ jobs:
             ssh -i ~/.ssh/om.pem \
               -o StrictHostKeyChecking=no \
               ec2-user@"$IP" \
-              "sudo install -m 644 /tmp/index.html /usr/share/nginx/html/index.html && sudo systemctl enable --now nginx"
+              "sudo install -m 644 /tmp/index.html /usr/share/nginx/html/index.html && sudo systemctl restart nginx"
 
-            echo "Deployment completed on $IP"
+            echo "Successfully deployed to $IP"
           done
 
       - name: Remove Temporary SSH Access
-        if: always() && env.SSH_RULE_ADDED == 'true'
+        if: always()
         run: |
-          aws ec2 revoke-security-group-ingress \
-            --group-id "$SG_ID" \
-            --protocol tcp \
-            --port 22 \
-            --cidr "$RUNNER_IP/32"
+          if [ -n "$SG_ID" ] && [ -n "$RUNNER_IP" ]; then
+            aws ec2 revoke-security-group-ingress \
+              --group-id "$SG_ID" \
+              --protocol tcp \
+              --port 22 \
+              --cidr "$RUNNER_IP/32" || true
+          fi
